@@ -1,0 +1,409 @@
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+import { createServer } from 'vite';
+
+const server = await createServer({ server: { host: '127.0.0.1', port: 5198, hmr: false }, logLevel: 'error' });
+await server.listen();
+const url = server.resolvedUrls.local[0];
+let browser;
+const errors = [];
+const watch = page => {
+  page.on('pageerror', error => errors.push(error.stack ?? error.message));
+  page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+};
+const profile = page => page.evaluate(() => JSON.parse(localStorage.getItem('outpost.player.v3')));
+const hook = page => page.evaluate(async () => {
+  const entry = performance.getEntriesByType('resource').find(item => item.name.includes('GameEngine.ts'));
+  const { GameEngine } = await import(entry.name);
+  const start = GameEngine.prototype.startMatch;
+  GameEngine.prototype.startMatch = function () { window.testMatch = this; start.call(this); };
+});
+const calm = page => page.evaluate(() => {
+  const game = window.testMatch;
+  game.roundState = 'live';
+  game.roundTimer = 115;
+  game.hp = 100;
+  game.bots.bots.forEach(bot => { bot.cooldown = 999; });
+});
+
+try {
+  browser = await chromium.launch({ args: ['--enable-unsafe-swiftshader'] });
+  const page = await browser.newPage({ viewport: { width: 1320, height: 820 }, reducedMotion: 'reduce' });
+  page.setDefaultTimeout(18000);
+  watch(page);
+  await page.goto(url);
+  await page.waitForSelector('.actor canvas[data-ready]');
+
+  // 1. Simplified Main Lobby & Bottom Bar
+  assert.equal(await page.locator('h1').innerText(), 'REKABETÇİ');
+  assert.deepEqual(await page.locator('nav button').allTextContents(), ['Oyna', 'Envanter', 'Mağaza', 'Ayarlar']);
+  assert.deepEqual(await page.locator('footer button').allTextContents(), ['Tam ekran']);
+  assert.equal(await page.getByText('Kontroller', { exact: true }).count(), 0);
+
+  // 2. Expanded Profile Customization (Name + Avatar Logo + Showcase Skin)
+  await page.locator('.user-profile').click();
+  await page.waitForSelector('.avatar-picker-grid');
+  await page.locator('.edit-name').click();
+  await page.locator('dialog form input').fill('Fırtına');
+  await page.keyboard.press('Enter');
+  await page.locator('.avatar-choice').nth(2).click();
+  await page.keyboard.press('Escape');
+  await page.reload();
+  await page.waitForSelector('.launch');
+  const savedProfile = await profile(page);
+  assert.equal(savedProfile.name, 'Fırtına');
+  assert.equal(savedProfile.avatar, 'aegis');
+  console.log('Profile customization & persistence OK');
+
+  // 3. Rarity Pool (50 + 25 + 12 + 6 + 3 + 1) & Mythic/Elite 3D Geometry
+  await page.evaluate(async () => {
+    const check = (cond, msg) => { if (!cond) throw new Error(msg); };
+    const { getRarityCounts, SKIN_CATALOG } = await import('/src/game/progression/skinCatalog.ts');
+    const { SkinGenerator } = await import('/src/game/weapons/SkinGenerator.ts');
+    const { WeaponViewModel } = await import('/src/game/weapons/WeaponViewModel.ts');
+    const counts = getRarityCounts();
+    check(counts.rare === 50, `Expected 50 rare, got ${counts.rare}`);
+    check(counts.super_rare === 25, `Expected 25 super_rare, got ${counts.super_rare}`);
+    check(counts.epic === 12, `Expected 12 epic, got ${counts.epic}`);
+    check(counts.legendary === 6, `Expected 6 legendary, got ${counts.legendary}`);
+    check(counts.mythic === 3, `Expected 3 mythic, got ${counts.mythic}`);
+    check(counts.elite === 1, `Expected 1 elite, got ${counts.elite}`);
+    check(SKIN_CATALOG.length === 97, 'Expected 97 collectible skins');
+
+    const gen = new SkinGenerator();
+    for (const skin of SKIN_CATALOG.filter(s => s.rarity === 'mythic' || s.rarity === 'elite')) {
+      const mats = gen.getMaterialSet(skin.weapon, skin.id);
+      const item = WeaponViewModel.displayItem(skin.weapon, mats, skin.id);
+      check(item.children.length > 10, `Mythic/Elite 3D geometry missing for ${skin.id}`);
+    }
+    gen.dispose();
+  });
+  console.log('97-skin rarity pool & Mythic/Elite 3D geometry OK');
+
+  // 3b. Silent case-opening gates & proportional redistribution (never exposed in UI)
+  await page.evaluate(async () => {
+    const check = (cond, msg) => { if (!cond) throw new Error(msg); };
+    const { drawSkinFromCase } = await import('/src/game/progression/catalog.ts');
+    const { PlayerStore } = await import('/src/game/progression/PlayerStore.ts');
+    const { getSkinDef } = await import('/src/game/progression/skinCatalog.ts');
+    const highTiers = new Set(['legendary', 'mythic', 'elite']);
+
+    // Deterministic boundary draws with controlled randomness
+    const r95 = () => 95 / 99.5;
+    check(drawSkinFromCase('vanguard', r95, 14).rarity === 'epic', 'Legendary must stay gated below 15 opens');
+    check(drawSkinFromCase('vanguard', r95, 15).rarity === 'legendary', 'Legendary must unlock at the 15th open');
+    const r985 = () => 98.5 / 99.5;
+    check(drawSkinFromCase('vanguard', r985, 24).rarity === 'legendary', 'Mythic must stay gated below 25 opens');
+    check(drawSkinFromCase('vanguard', r985, 25).rarity === 'mythic', 'Mythic must unlock at the 25th open');
+    check(drawSkinFromCase('vanguard', () => 0.999999, 34).rarity === 'mythic', 'Elite must stay gated below 35 opens');
+    check(drawSkinFromCase('vanguard', () => 0.999999, 35).rarity === 'elite', 'Elite must unlock at the 35th open');
+
+    // Redistribution: early draws never leak a gated tier
+    for (let i = 0; i < 400; i++) {
+      check(!highTiers.has(drawSkinFromCase('vanguard', Math.random, 3).rarity), 'Gated tier leaked into early draws');
+    }
+
+    // Counter persists silently through real store openings
+    const base = {
+      name: 'T', avatar: 'raven', credits: 200000,
+      showcase: { weapon: 'ak47', variant: 'default' },
+      equipped: { glock18: 'default', deagle: 'default', mp9: 'default', ak47: 'default', awp: 'default' },
+      unlocked: {}, favorite: 'ak47', settings: {},
+      match: { team: 'CT', mode: 'competitive', difficulty: 'medium' },
+      stats: { played: 0, won: 0, kills: 0, headshots: 0, xp: 0 }, opens: 0,
+    };
+    let record = JSON.stringify(base);
+    const mem = { getItem: () => record, setItem: (_k, v) => { record = v; } };
+    const store = new PlayerStore(mem);
+    for (let i = 0; i < 14; i++) {
+      const drop = store.openCase('vanguard');
+      check(drop && !highTiers.has(getSkinDef(drop.skinId).rarity), `Gate broken on open #${i + 1}`);
+    }
+    check(JSON.parse(record).opens === 14, 'Open counter must persist to storage');
+    for (let i = 14; i < 25; i++) {
+      const rarity = getSkinDef(store.openCase('vanguard').skinId).rarity;
+      check(rarity !== 'mythic' && rarity !== 'elite', `Mythic/elite leaked on open #${i + 1}`);
+    }
+  });
+  console.log('Silent case-opening gates & weighted redistribution OK');
+
+  // 4. 3D Shop (2 Cases), 3D Opening Animation & Inventory Unlock Integration
+  await page.locator('nav button').nth(2).click();
+  await page.waitForSelector('.case-3d-card');
+  assert.equal(await page.locator('.case-3d-card').count(), 2);
+  assert.equal(await page.locator('.case-3d-canvas').count(), 2);
+  assert.equal(await page.locator('.vault-header .inventory-count').count(), 0);
+  assert.ok(!(await page.locator('.fine-print').innerText()).includes('Havuz dağılımı'));
+  await page.locator('.case-3d-card').first().locator('.primary-btn').click();
+  await page.waitForSelector('.case-open-canvas');
+  await page.locator('.skip-open-btn').click();
+  await page.waitForSelector('.case-reveal-info');
+  await page.locator('.reveal-actions button').first().click(); // Vitrin Skini Yap
+  const afterDrop = await profile(page);
+  assert.equal(afterDrop.credits, 2250);
+  const droppedSkinId = afterDrop.showcase.variant;
+  assert.ok(droppedSkinId !== 'default');
+  assert.ok(afterDrop.unlocked[droppedSkinId] >= 1);
+  await page.keyboard.press('Escape');
+
+  // Check Inventory 5 base weapons -> click dropped weapon -> unlocked vs locked skins
+  await page.locator('nav button').nth(1).click();
+  assert.equal(await page.locator('.weapon-card').count(), 5);
+  for (const src of await page.locator('.weapon-card img').evaluateAll(imgs => imgs.map(i => i.getAttribute('src')))) {
+    assert.ok(src.includes('-default.webp'));
+  }
+  const weaponOrder = ['glock18', 'deagle', 'mp9', 'ak47', 'awp'];
+  const droppedIdx = weaponOrder.indexOf(afterDrop.showcase.weapon);
+  await page.locator('.weapon-card').nth(droppedIdx).click();
+  await page.waitForSelector('.skin-catalog-grid');
+  assert.ok((await page.locator('.finish-card.unlocked-item').count()) >= 2);
+  assert.ok((await page.locator('.finish-card.locked').count()) >= 10);
+  await page.keyboard.press('Escape');
+  console.log('3D Shop, case opening animation, drop unlock & inventory integration OK');
+
+  // 5. Keybindings
+  await page.locator('nav button').nth(3).click();
+  await page.getByRole('tab', { name: 'Tuş Atamaları' }).click();
+  await page.locator('.binding-assign').first().click();
+  await page.keyboard.press('i');
+  assert.equal((await profile(page)).settings.bindings.forward, 'KeyI');
+  await page.getByRole('button', { name: 'Tümünü sıfırla' }).click();
+  await page.locator('.binding-assign').nth(13).click();
+  await page.keyboard.press('g');
+  assert.equal((await profile(page)).settings.bindings.buy, 'KeyG');
+
+  // 6. Tactical Team AI, Varied Routes, Every-Round C4 & Kill Effects
+  await page.evaluate(async () => {
+    const check = (cond, msg) => { if (!cond) throw new Error(msg); };
+    const { BotManager } = await import('/src/game/entities/BotManager.ts');
+    const { buildDeOutpost } = await import('/src/game/map/DeOutpostBuilder.ts');
+    const { Scene, Vector3 } = await import('/node_modules/three/build/three.module.js');
+    const scene = new Scene();
+    const map = buildDeOutpost(scene);
+    const bots = new BotManager(scene, map);
+
+    const strategies = new Set();
+    const formations = new Set();
+    for (let r = 1; r <= 5; r++) {
+      const carrierSlot = r % 5;
+      bots.spawnTeams('CT', r, false, 'medium', carrierSlot);
+      strategies.add(bots.plan.tStrategy);
+      formations.add(bots.plan.ctFormation);
+      const carrier = bots.getBombCarrier();
+      check(!!carrier && carrier.slotIndex === carrierSlot, `Round ${r} C4 carrier missing`);
+      check(carrier.model.pack.visible === true, '3D C4 pack must be visible on carrier');
+    }
+    check(strategies.size >= 3, 'Bots must vary T routes across rounds');
+    check(formations.size >= 2, 'CT bots must vary defensive setups across rounds');
+
+    // Objective check for A & B
+    const human = { id: 'player', team: 'CT', pos: new Vector3(0, 0, -34), eyePos: new Vector3(0, 1.6, -34), alive: false, hasBomb: false, yaw: 0 };
+    for (const site of ['A', 'B']) {
+      bots.spawnTeams('CT', 1, true, 'medium', 1);
+      bots.plan.setSite(site);
+      const attack = bots.bots.filter(b => b.team === 'T');
+      const defend = bots.bots.filter(b => b.team === 'CT');
+      const objective = { planted: false, site: null, pos: null, seconds: 40 };
+      let done = false;
+      for (let tick = 0; tick < 65 * 25 && !done; tick++) {
+        bots.bots = objective.planted ? defend : attack;
+        bots.update(1 / 25, false, human, objective, {
+          step() {},
+          shot() {},
+          plant(bot, where) { Object.assign(objective, { planted: true, site: where, pos: bot.pos.clone() }); },
+          defuse() { done = true; },
+        });
+      }
+      check(done && objective.site === site, `Objective completion failed for site ${site}`);
+    }
+    bots.dispose();
+  });
+  console.log('Tactical AI multi-route, C4 carrier assignment & A/B objectives OK');
+
+  // 7. Match HUD, Pre-Match Skin Lock, Kill Effect & Multi-Round C4
+  await hook(page);
+  await page.locator('nav button').first().click();
+  await page.locator('.setup-controls .select-face').first().click();
+  await page.getByRole('option').last().click(); // T Team
+  await page.locator('.launch').click();
+  await page.waitForSelector('.match-hud');
+  await calm(page);
+
+  const hudText = await page.locator('.match-hud').innerText();
+  for (const forbidden of ['FPS', 'K/D', 'TAM İSABET', 'SAPMA', 'İncele', 'Skin', 'SATIN AL', 'm/s']) {
+    assert.ok(!hudText.includes(forbidden), `Unexpected HUD text: ${forbidden}`);
+  }
+  const hasC4InTeam = await page.evaluate(() => {
+    const g = window.testMatch;
+    return g.hasBomb || !!g.bots.getBombCarrier();
+  });
+  assert.equal(hasC4InTeam, true);
+  assert.ok((await page.locator('.hud-c4-carrier').count()) === 1);
+
+  // Test Kill Effect (world shockwave only; kill info lives exclusively in the feed)
+  const ringsCreated = await page.evaluate(() => {
+    const g = window.testMatch;
+    const enemy = g.bots.bots.find(b => b.team !== g.playerTeam && b.alive);
+    g.effects.spawnKillEffect(enemy.position, true);
+    g.emitSnapshot();
+    return g.effects.rings.length;
+  });
+  assert.ok(ringsCreated >= 1);
+  assert.equal(await page.locator('.kill-notice').count(), 0);
+
+  // 7b. Top-right Kill Feed: stacking, max cap, distinct weapon colors, expiry (4-5s), and real lethal hook
+  const feedCheck = await page.evaluate(async () => {
+    const { WEAPON_FEED_THEMES, KILL_FEED_TTL, KILL_FEED_MAX } = await import('/src/game/weapons/killFeedTheme.ts');
+    const { buildWeaponRig } = await import('/src/game/weapons/WeaponModels.ts');
+    const { AgentKit, AgentRig } = await import('/src/game/entities/AgentRig.ts');
+    const accents = new Set(Object.values(WEAPON_FEED_THEMES).map(t => t.accent));
+    if (accents.size !== 6) throw new Error('Expected 6 distinct weapon kill-feed accent colors');
+    if (KILL_FEED_TTL < 4 || KILL_FEED_TTL > 5) throw new Error(`Expected 4-5s TTL, got ${KILL_FEED_TTL}`);
+
+    // Verify all 6 detailed weapon rigs & costume isolation
+    for (const id of ['glock18', 'deagle', 'mp9', 'ak47', 'awp', 'knife']) {
+      const rig = buildWeaponRig(id);
+      let meshCount = 0;
+      rig.root.traverse(n => { if (n.isMesh) meshCount++; });
+      if (meshCount < 18) throw new Error(`Weapon ${id} expected detailed mesh count, got ${meshCount}`);
+      for (const list of Object.values(rig.parts)) {
+        if (list.some(m => m.userData.costume)) throw new Error(`Costume mesh leaked into skin bucket on ${id}`);
+      }
+    }
+
+    // Verify detailed CT/T AgentRig across all 5 weapons & preserved 7 hitboxes
+    const kit = new AgentKit();
+    for (const team of ['CT', 'T']) {
+      for (const wp of ['glock18', 'deagle', 'mp9', 'ak47', 'awp']) {
+        const rig = new AgentRig(kit, `${team}_${wp}`, team, wp, true);
+        if (rig.hitMeshes.length !== 7) throw new Error(`Expected 7 hitboxes on ${team} ${wp}`);
+        rig.animate(0.05, 3.2, false, 0.5, 0.8, true);
+        rig.animate(0.05, 0, true, 0, 0, true);
+      }
+    }
+    kit.dispose();
+
+    const g = window.testMatch;
+    g.killFeed = [];
+    const sample = [
+      ['Yaman', 'CT', 'Demir', 'T', 'glock18', 'Glock-18', false, false],
+      ['Bora', 'T', 'Kerem', 'CT', 'deagle', 'Desert Eagle', true, false],
+      ['Arda', 'CT', 'Sarp', 'T', 'mp9', 'MP9', false, false],
+      ['Fırtına', 'T', 'Atlas', 'CT', 'ak47', 'AK-47', true, true],
+      ['Deniz', 'CT', 'Volkan', 'T', 'awp', 'AWP', true, false],
+      ['Fırtına', 'T', 'Yaman', 'CT', 'knife', 'Bıçak', false, true],
+    ];
+    for (const [k, kt, v, vt, wid, wn, hs, pk] of sample) {
+      g.pushKillFeed(k, kt, v, vt, wid, wn, hs, pk, false);
+    }
+    g.emitSnapshot();
+    return { count: g.killFeed.length, max: KILL_FEED_MAX };
+  });
+  assert.equal(feedCheck.count, feedCheck.max);
+  await page.waitForSelector('.kill-feed-row');
+  const feedBox = await page.locator('.kill-feed').boundingBox();
+  assert.ok(feedBox && feedBox.x > 700 && feedBox.y < 60, 'Kill feed must sit at top-right');
+  const rowColors = await page.locator('.kill-feed-row').evaluateAll(rows =>
+    rows.map(r => getComputedStyle(r).getPropertyValue('--kf-accent').trim())
+  );
+  assert.equal(rowColors.length, 5);
+  assert.equal(new Set(rowColors).size, 5, 'Each visible weapon row should have its own accent color');
+  // Verify smooth expiry & auto-removal
+  await page.evaluate(() => {
+    const g = window.testMatch;
+    g.killFeed = g.killFeed.map(e => ({ ...e, age: e.ttl - 0.1 }));
+    g.emitSnapshot();
+  });
+  await page.waitForFunction(() => document.querySelectorAll('.kill-feed-row').length === 0, null, { timeout: 6000 });
+  console.log('Top-right weapon-colored kill feed, expiry & detailed 3D weapon/agent rigs OK');
+
+  // Buy menu has no skin switcher
+  await page.keyboard.press('g');
+  await page.waitForSelector('.buy-view');
+  assert.equal(await page.locator('.buy-view select').count(), 0);
+  await page.keyboard.press('g');
+  await page.waitForSelector('.match-hud');
+
+  // Pause menu: round-reset removed, leaving home requires explicit confirmation
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.pause-view');
+  assert.equal(await page.getByText('Raundu sıfırla').count(), 0);
+  await page.locator('.pause-buttons button', { hasText: 'Ana menü' }).click();
+  await page.waitForSelector('.game-dialog');
+  assert.ok((await page.locator('.game-dialog').innerText()).includes('hiçbir ödül almayacaksın'));
+  await page.locator('.game-dialog button', { hasText: 'İptal' }).click();
+  await page.waitForTimeout(250);
+  assert.equal(await page.locator('.pause-view').count(), 1);
+
+  // Reset keybindings cleanly for mobile & future runs
+  await page.getByRole('tab', { name: 'Tuş Atamaları' }).click();
+  await page.getByRole('button', { name: 'Tümünü sıfırla' }).click();
+  await page.locator('.pause-buttons .primary-btn').click();
+  await page.waitForSelector('.match-hud');
+  console.log('Clean HUD, kill effect, pause cleanup & leave-match confirmation OK');
+
+  // 8. Multi-Touch Mobile Controls
+  const mobileCtx = await browser.newContext({ viewport: { width: 844, height: 390 }, hasTouch: true, isMobile: true });
+  const mobile = await mobileCtx.newPage();
+  mobile.setDefaultTimeout(18000);
+  watch(mobile);
+  await mobile.goto(url);
+  await mobile.waitForSelector('.launch');
+  await hook(mobile);
+  await mobile.locator('.launch').tap();
+  await mobile.waitForSelector('.match-hud');
+  await calm(mobile);
+  const stick = await mobile.locator('.thumbstick').boundingBox();
+  const fire = await mobile.locator('.touch-fire').boundingBox();
+  const cdp = await mobileCtx.newCDPSession(mobile);
+  const sx = stick.x + stick.width / 2, sy = stick.y + stick.height / 2;
+  const fx = fire.x + fire.width / 2, fy = fire.y + fire.height / 2;
+  const lx = 500, ly = 165;
+  const start = await mobile.evaluate(() => {
+    const g = window.testMatch;
+    return { x: g.player.position.x, z: g.player.position.z, yaw: g.player.yaw, pitch: g.player.pitch, ammo: g.getActiveWeapon().ammo };
+  });
+  await cdp.send('Input.dispatchTouchEvent', {
+    type: 'touchStart',
+    touchPoints: [{ id: 1, x: sx, y: sy }, { id: 2, x: fx, y: fy }, { id: 3, x: lx, y: ly }],
+  });
+  await mobile.waitForTimeout(90);
+  for (let step = 1; step <= 6; step++) {
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchMove',
+      touchPoints: [
+        { id: 1, x: sx + 30, y: sy },
+        { id: 2, x: fx + step * 6, y: fy - step * 3 },
+        { id: 3, x: lx + step * 9, y: ly + step * 4 },
+      ],
+    });
+    await mobile.waitForTimeout(45);
+  }
+  const during = await mobile.evaluate(() => {
+    const g = window.testMatch;
+    return {
+      fire: g.input.isActionDown('fire'),
+      move: g.input.movement().right,
+      x: g.player.position.x,
+      z: g.player.position.z,
+      yaw: g.player.yaw,
+      pitch: g.player.pitch,
+      ammo: g.getActiveWeapon().ammo,
+    };
+  });
+  assert.equal(during.fire, true);
+  assert.ok(during.move > 0.5);
+  assert.ok(Math.hypot(during.x - start.x, during.z - start.z) > 0.2);
+  assert.ok(Math.abs(during.yaw - start.yaw) + Math.abs(during.pitch - start.pitch) > 0.05);
+  assert.ok(during.ammo < start.ammo);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await mobile.waitForTimeout(90);
+  assert.equal(await mobile.evaluate(() => window.testMatch.input.isActionDown('fire')), false);
+  console.log('Multi-touch movement + look + held fire OK');
+
+  assert.deepEqual(errors, []);
+  console.log('All 6 feature checks passed!');
+} finally {
+  await browser?.close();
+  await server.close();
+}
